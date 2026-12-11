@@ -1,0 +1,12 @@
+ENGLISH COACH JP - INSTALACION ANDROID
+
+1. Descomprime este ZIP.
+2. Publica TODOS los archivos de esta carpeta juntos en un hosting HTTPS (por ejemplo, GitHub Pages).
+3. Abre la direccion HTTPS desde Chrome en Android.
+4. Menu de Chrome (tres puntos) > Instalar app o Agregar a pantalla principal.
+5. Abre English JP desde el icono.
+
+NOTA: abrir index.html como archivo local NO instala la PWA.
+El progreso se guarda localmente en el navegador/dispositivo.
+90 dias organizados en 6 ciclos de 15 temas, con repaso espaciado de frases; no son 90 conjuntos distintos de frases.
+La voz depende de Android y del navegador.
