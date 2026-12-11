@@ -1,36 +1,50 @@
 import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, createUserWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, createUserWithEmailAndPassword, updatePassword, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, doc, getDoc, setDoc, updateDoc, collection, getDocs, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 import { pronScore, pronLevel } from "./scoring.js";
 
 const $ = id => document.getElementById(id);
-const SCREENS = ['loading','setup','login','blocked','appArea'];
+const SCREENS = ['loading','setup','login','blocked','mustChange','appArea'];
 const screen = s => SCREENS.forEach(x => $(x).classList.toggle('hidden', x !== s));
 const TOTAL = 90;
-const unit = d => UNITS[d % UNITS.length];
-const rows = () => unit(st.day)[1];
 const st = { user:null, profile:null, day:0, idx:0, done:new Set(), pron:{}, quiz:{} };
 
-if (!firebaseConfig || String(firebaseConfig.apiKey).includes('PEGAR')) { screen('setup'); throw new Error('Configura firebase-config.js'); }
+/* Nombre del usuario en las frases */
+const firstName = () => {
+  const n = String((st.profile && st.profile.name) || '').trim().split(/\s+/)[0];
+  return n ? n.charAt(0).toUpperCase() + n.slice(1) : 'Alex';
+};
+const P = s => String(s).split('{NAME}').join(firstName());
+const unit = d => UNITS[d % UNITS.length];
+const rows = () => unit(st.day)[1].map(r => [P(r[0]), P(r[1])]);
 
+if (!firebaseConfig || String(firebaseConfig.apiKey).includes('PEGAR')) { screen('setup'); throw new Error('Configura firebase-config.js'); }
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 
 const AUTH_ERR = {
-  'auth/invalid-credential':'Correo o contraseña incorrectos.','auth/wrong-password':'Correo o contraseña incorrectos.','auth/user-not-found':'Correo o contraseña incorrectos.',
+  'auth/invalid-credential':'Correo o contraseña incorrectos.','auth/wrong-password':'Contraseña incorrecta.','auth/user-not-found':'Correo o contraseña incorrectos.',
   'auth/invalid-email':'El correo no es válido.','auth/too-many-requests':'Demasiados intentos. Espera unos minutos.','auth/network-request-failed':'Sin conexión a Internet.',
   'auth/email-already-in-use':'Ese correo ya tiene una cuenta.','auth/weak-password':'La contraseña debe tener al menos 6 caracteres.',
-  'auth/unauthorized-domain':'Dominio no autorizado en Firebase (Authentication > Settings > Authorized domains).','auth/user-disabled':'Esta cuenta fue deshabilitada.',
+  'auth/requires-recent-login':'Por seguridad, cierra sesión, vuelve a entrar e inténtalo de nuevo.',
+  'auth/unauthorized-domain':'Dominio no autorizado en Firebase (Authentication > Configuración > Dominios autorizados).','auth/user-disabled':'Esta cuenta fue deshabilitada.',
+  'auth/invalid-api-key':'La apiKey de firebase-config.js no es válida.','auth/api-key-not-valid.-please-pass-a-valid-api-key.':'La apiKey de firebase-config.js no es válida.',
   'permission-denied':'Sin permisos. Revisa las reglas de Firestore y el perfil del usuario.'
 };
 const errMsg = e => AUTH_ERR[e && e.code] || ('Error: ' + (e && (e.code || e.message) || 'desconocido'));
+const checkNew = (a, b, old) => {
+  if (a.length < 6) return 'La nueva contraseña debe tener al menos 6 caracteres.';
+  if (a !== b) return 'Las contraseñas nuevas no coinciden.';
+  if (old !== undefined && a === old) return 'La nueva contraseña debe ser distinta de la actual.';
+  return '';
+};
 
 /* ---------- Sesion ---------- */
 $('loginForm').addEventListener('submit', async e => {
   e.preventDefault(); $('loginMsg').textContent = 'Ingresando…';
-  try { await signInWithEmailAndPassword(auth, $('email').value.trim(), $('pass').value); $('loginMsg').textContent=''; }
+  try { await signInWithEmailAndPassword(auth, $('email').value.trim(), $('pass').value); $('loginMsg').textContent = ''; $('pass').value = ''; }
   catch (err) { $('loginMsg').textContent = errMsg(err); }
 });
 $('forgot').addEventListener('click', async () => {
@@ -42,7 +56,7 @@ $('forgot').addEventListener('click', async () => {
 $('logout').addEventListener('click', () => signOut(auth));
 
 onAuthStateChanged(auth, async user => {
-  st.user = user; $('logout').classList.toggle('hidden', !user);
+  st.user = user; st.profile = null; $('logout').classList.toggle('hidden', !user);
   ['summary','progress'].forEach(x => $(x).classList.add('hidden'));
   if (!user) { $('hello').textContent = '15 minutos diarios · 90 días'; screen('login'); return; }
   screen('loading');
@@ -50,12 +64,51 @@ onAuthStateChanged(auth, async user => {
     const p = await getDoc(doc(db, 'users', user.uid));
     if (!p.exists() || p.data().active !== true) { screen('blocked'); return; }
     st.profile = p.data();
-    $('hello').textContent = '¡Hola, ' + (st.profile.name || user.email) + '! 👋';
-    $('adminTab').classList.toggle('hidden', st.profile.role !== 'admin');
-    await loadProgress();
-    ['summary','progress'].forEach(x => $(x).classList.remove('hidden'));
-    screen('appArea'); show('lesson'); render();
+    $('hello').textContent = '¡Hola, ' + firstName() + '! 👋';
+    if (st.profile.mustChangePassword === true) {
+      $('mcHello').textContent = firstName() + ', estás usando una contraseña temporal. Antes de comenzar, crea una contraseña que solo tú conozcas.';
+      $('mcMsg').textContent = ''; screen('mustChange'); return;
+    }
+    await enterApp();
   } catch (err) { $('loginMsg').textContent = errMsg(err); await signOut(auth); }
+});
+
+async function enterApp() {
+  $('adminTab').classList.toggle('hidden', st.profile.role !== 'admin');
+  $('accInfo').textContent = 'Cuenta: ' + (st.user.email || '');
+  await loadProgress();
+  ['summary','progress'].forEach(x => $(x).classList.remove('hidden'));
+  screen('appArea'); show('lesson'); render();
+}
+
+/* ---------- Cambio obligatorio (primer ingreso) ---------- */
+$('mcForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const a = $('mcNew').value, b = $('mcRep').value, v = checkNew(a, b);
+  if (v) { $('mcMsg').textContent = v; return; }
+  $('mcMsg').textContent = 'Guardando…';
+  try {
+    await updatePassword(st.user, a);
+    await updateDoc(doc(db, 'users', st.user.uid), { mustChangePassword:false });
+    st.profile.mustChangePassword = false;
+    e.target.reset(); $('mcMsg').textContent = '';
+    await enterApp();
+  } catch (err) { $('mcMsg').textContent = errMsg(err); }
+});
+
+/* ---------- Cambiar contraseña (Mi cuenta) ---------- */
+$('cpForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const cur = $('cpCur').value, a = $('cpNew').value, b = $('cpRep').value, v = checkNew(a, b, cur);
+  if (v) { $('cpMsg').textContent = v; return; }
+  $('cpMsg').textContent = 'Cambiando…';
+  try {
+    await reauthenticateWithCredential(st.user, EmailAuthProvider.credential(st.user.email, cur));
+    await updatePassword(st.user, a);
+    e.target.reset(); $('cpMsg').textContent = '✅ Contraseña cambiada. Úsala la próxima vez que ingreses.';
+  } catch (err) {
+    $('cpMsg').textContent = (err && (err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password')) ? 'La contraseña actual no es correcta.' : errMsg(err);
+  }
 });
 
 /* ---------- Progreso ---------- */
@@ -68,7 +121,7 @@ async function loadProgress() {
     st.day = Number.isInteger(d.day) && d.day >= 0 && d.day < TOTAL ? d.day : 0;
     st.pron = d.pron || {}; st.quiz = d.quiz || {};
   } else {
-    try { // importar avance de la version 1 guardado en este dispositivo
+    try {
       const old = JSON.parse(localStorage.getItem('englishjp-v1') || '{}');
       if (Array.isArray(old.done) && old.done.length && confirm('Encontré ' + old.done.length + ' día(s) aprobados de la versión anterior en este dispositivo. ¿Quieres pasarlos a tu cuenta?')) {
         st.done = new Set(old.done.filter(n => Number.isInteger(n) && n >= 0 && n < TOTAL));
@@ -95,7 +148,6 @@ function show(t) {
   if (t === 'admin') loadUsers();
 }
 tabs.forEach(b => b.addEventListener('click', () => b.dataset.tab === 'quiz' ? startQuiz() : show(b.dataset.tab)));
-
 for (let i = 0; i < TOTAL; i++) { const o = document.createElement('option'); o.value = i; $('day').appendChild(o); }
 function refreshOptions() { for (let i = 0; i < TOTAL; i++) $('day').options[i].textContent = 'Día ' + (i+1) + ' · ' + unit(i)[0] + (st.done.has(i) ? ' ✓' : ''); }
 const key = () => st.day + '-' + st.idx;
@@ -164,7 +216,7 @@ function question() {
   $('qTitle').textContent = 'Evaluación · Día ' + (st.day+1);
   $('qCount').textContent = 'Pregunta ' + (q+1) + ' de 5 · Aciertos: ' + score;
   $('qText').textContent = r[q][0]; $('status').textContent = ''; $('qNext').classList.add('hidden');
-  const correct = r[q][1], others = UNITS.flatMap(x => x[1].map(y => y[1])).filter(x => x !== correct);
+  const correct = r[q][1], others = UNITS.flatMap(x => x[1].map(y => P(y[1]))).filter(x => x !== correct);
   let opts = [correct]; const off = (st.day*17 + q*11) % others.length;
   for (let i = 0; opts.length < 4 && i < others.length; i++) { const x = others[(off + i*7) % others.length]; if (!opts.includes(x)) opts.push(x); }
   const rot = (st.day + q) % 4; opts = opts.slice(rot).concat(opts.slice(0, rot));
@@ -189,13 +241,13 @@ $('qNext').addEventListener('click', () => {
   save(); render();
   $('qTitle').textContent = 'Resultado: ' + score + '/5';
   $('qCount').textContent = score >= 4 ? '🎉 ¡Día aprobado!' : 'Necesitas 4 aciertos para aprobar';
-  $('qText').textContent = score >= 4 ? '¡Buen trabajo, ' + ((st.profile && st.profile.name) || '') + '!' : 'Repasa las frases e inténtalo otra vez.';
+  $('qText').textContent = score >= 4 ? '¡Buen trabajo, ' + firstName() + '!' : 'Repasa las frases e inténtalo otra vez, ' + firstName() + '.';
   $('qHelp').classList.add('hidden'); $('answers').replaceChildren();
   $('status').textContent = score >= 4 ? 'Tu progreso quedó guardado en tu cuenta.' : '';
   $('qNext').textContent = 'Repetir evaluación ↻';
 });
 
-/* ---------- Avance ---------- */
+/* ---------- Mi cuenta ---------- */
 const avg = obj => { const v = Object.values(obj || {}).filter(Number.isFinite); return v.length ? Math.round(v.reduce((a,b) => a+b, 0) / v.length) : null; };
 function stats() {
   $('stDays').textContent = st.done.size + '/' + TOTAL;
@@ -210,18 +262,17 @@ $('continue').addEventListener('click', () => {
 /* ---------- Administracion ---------- */
 $('newUser').addEventListener('submit', async e => {
   e.preventDefault();
-  const name = $('nuName').value.trim(), email = $('nuEmail').value.trim(), pass = $('nuPass').value, role = $('nuRole').value, reset = $('nuReset').checked;
+  const name = $('nuName').value.trim(), email = $('nuEmail').value.trim(), pass = $('nuPass').value, role = $('nuRole').value, must = $('nuMust').checked, reset = $('nuReset').checked;
   if (!name || !email || pass.length < 6) { $('nuMsg').textContent = 'Completa nombre, correo y una contraseña de al menos 6 caracteres.'; return; }
   $('nuMsg').textContent = 'Creando usuario…';
-  // App secundaria: crea la cuenta sin cerrar la sesion del administrador
   const sec = initializeApp(firebaseConfig, 'sec-' + Date.now()), secAuth = getAuth(sec);
   try {
     const cred = await createUserWithEmailAndPassword(secAuth, email, pass);
-    await setDoc(doc(db, 'users', cred.user.uid), { name, email, role, active:true, createdAt:serverTimestamp() });
-    let extra = '';
-    if (reset) { try { await sendPasswordResetEmail(auth, email); extra = ' Se envió el correo para definir contraseña.'; } catch { extra = ' (No se pudo enviar el correo; entrégale la contraseña temporal.)'; } }
+    await setDoc(doc(db, 'users', cred.user.uid), { name, email, role, active:true, mustChangePassword:must, createdAt:serverTimestamp() });
+    let extra = must ? ' Al primer ingreso se le pedirá crear su propia contraseña.' : '';
+    if (reset) { try { await sendPasswordResetEmail(auth, email); extra += ' Se envió el correo de cambio de contraseña.'; } catch { extra += ' (No se pudo enviar el correo.)'; } }
     $('nuMsg').textContent = '✅ Usuario ' + name + ' creado.' + extra;
-    e.target.reset(); $('nuReset').checked = true; loadUsers();
+    e.target.reset(); $('nuMust').checked = true; $('nuReset').checked = false; loadUsers();
   } catch (err) { $('nuMsg').textContent = errMsg(err); }
   finally { try { await signOut(secAuth); } catch {} try { await deleteApp(sec); } catch {} }
 });
@@ -241,8 +292,10 @@ async function loadUsers() {
     list.forEach(u => {
       const card = document.createElement('div'); card.className = 'user';
       const title = document.createElement('div'); const nm = document.createElement('b'); nm.textContent = u.name || '(sin nombre)'; title.appendChild(nm);
-      const t1 = document.createElement('span'); t1.className = 'tag'; t1.textContent = u.role === 'admin' ? 'Admin' : 'Estudiante'; title.appendChild(t1);
-      const t2 = document.createElement('span'); t2.className = 'tag' + (u.active ? '' : ' off'); t2.textContent = u.active ? 'Activo' : 'Inactivo'; title.appendChild(t2);
+      const tag = (txt, cls) => { const t = document.createElement('span'); t.className = 'tag' + (cls ? ' ' + cls : ''); t.textContent = txt; title.appendChild(t); };
+      tag(u.role === 'admin' ? 'Admin' : 'Estudiante');
+      tag(u.active ? 'Activo' : 'Inactivo', u.active ? '' : 'off');
+      if (u.mustChangePassword === true) tag('Contraseña temporal', 'warn');
       const info = document.createElement('div'); info.className = 'muted';
       const a = avg(u.prog.pron);
       info.textContent = (u.email || '') + ' · Días aprobados: ' + ((u.prog.done || []).length) + '/' + TOTAL + ' · Pronunciación: ' + (a === null ? '–' : a + '%');
@@ -253,7 +306,7 @@ async function loadUsers() {
         if (u.active && !confirm('¿Desactivar a ' + (u.name || u.email) + '? No podrá ingresar.')) return;
         try { await updateDoc(doc(db, 'users', u.id), { active: !u.active }); loadUsers(); } catch (err) { alert(errMsg(err)); }
       });
-      const rs = document.createElement('button'); rs.type = 'button'; rs.textContent = 'Enviar cambio de contraseña';
+      const rs = document.createElement('button'); rs.type = 'button'; rs.textContent = 'Enviar correo de contraseña';
       rs.addEventListener('click', async () => { try { await sendPasswordResetEmail(auth, u.email); alert('Correo enviado a ' + u.email); } catch (err) { alert(errMsg(err)); } });
       row.append(tog, rs); card.append(title, info, row); box.appendChild(card);
     });
