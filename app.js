@@ -2,7 +2,8 @@ import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, createUserWithEmailAndPassword, updatePassword, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, doc, getDoc, setDoc, updateDoc, collection, getDocs, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
-import { pronScore, pronLevel } from "./scoring.js";
+import { evaluate, pronLevel } from "./scoring.js";
+import { initInterpreter, stopInterpreter, interpreterSupported } from "./interpreter.js";
 
 const $ = id => document.getElementById(id);
 const SCREENS = ['loading','setup','login','blocked','mustChange','appArea'];
@@ -53,7 +54,7 @@ $('forgot').addEventListener('click', async () => {
   try { await sendPasswordResetEmail(auth, em); $('loginMsg').textContent = 'Si el correo está registrado, recibirás un enlace para cambiar tu contraseña (revisa spam).'; }
   catch (err) { $('loginMsg').textContent = errMsg(err); }
 });
-$('logout').addEventListener('click', () => signOut(auth));
+$('logout').addEventListener('click', () => { stopRec(); stopInterpreter(); signOut(auth); });
 
 onAuthStateChanged(auth, async user => {
   st.user = user; st.profile = null; $('logout').classList.toggle('hidden', !user);
@@ -74,7 +75,11 @@ onAuthStateChanged(auth, async user => {
 });
 
 async function enterApp() {
-  $('adminTab').classList.toggle('hidden', st.profile.role !== 'admin');
+  const isAdmin = st.profile.role === 'admin';
+  $('adminTab').classList.toggle('hidden', !isAdmin);
+  const showInterp = isAdmin && interpreterSupported();   // por ahora: solo administrador y solo en PC
+  $('interpTab').classList.toggle('hidden', !showInterp);
+  if (showInterp) initInterpreter();
   $('accInfo').textContent = 'Cuenta: ' + (st.user.email || '');
   await loadProgress();
   ['summary','progress'].forEach(x => $(x).classList.remove('hidden'));
@@ -139,21 +144,25 @@ async function saveNow() {
   catch (err) { console.warn('No se pudo guardar', err); }
 }
 
-/* ---------- Aprender ---------- */
+/* ---------- Pestañas ---------- */
 const tabs = [...document.querySelectorAll('[data-tab]')];
 function show(t) {
+  if (t !== 'lesson') { stopRec(); stopAudio(); }
+  if (t !== 'interp') stopInterpreter();          // nunca traducir y practicar al mismo tiempo
   tabs.forEach(b => b.classList.toggle('active', b.dataset.tab === t));
-  ['lesson','quiz','plan','admin'].forEach(s => $(s).classList.toggle('hidden', s !== t));
+  ['lesson','quiz','interp','plan','admin'].forEach(s => $(s).classList.toggle('hidden', s !== t));
   if (t === 'plan') stats();
   if (t === 'admin') loadUsers();
 }
 tabs.forEach(b => b.addEventListener('click', () => b.dataset.tab === 'quiz' ? startQuiz() : show(b.dataset.tab)));
+
+/* ---------- Aprender ---------- */
 for (let i = 0; i < TOTAL; i++) { const o = document.createElement('option'); o.value = i; $('day').appendChild(o); }
 function refreshOptions() { for (let i = 0; i < TOTAL; i++) $('day').options[i].textContent = 'Día ' + (i+1) + ' · ' + unit(i)[0] + (st.done.has(i) ? ' ✓' : ''); }
 const key = () => st.day + '-' + st.idx;
 
 function render() {
-  refreshOptions(); stopRec();
+  refreshOptions(); stopRec(); stopAudio();
   $('day').value = st.day;
   $('topic').textContent = 'Día ' + (st.day+1) + ' · ' + unit(st.day)[0] + ' · Ciclo ' + (Math.floor(st.day/15)+1);
   $('count').textContent = 'Frase ' + (st.idx+1) + ' de ' + rows().length;
@@ -162,54 +171,108 @@ function render() {
   const best = st.pron[key()];
   $('pronBest').textContent = Number.isFinite(best) ? 'Tu mejor puntaje en esta frase: ' + best + '%' : 'Aún no has pronunciado esta frase.';
   $('summary').textContent = st.done.size + ' de ' + TOTAL + ' días aprobados'; $('progress').value = st.done.size;
+  updateButtons();
 }
 $('day').addEventListener('change', e => { st.day = Number(e.target.value); st.idx = 0; save(); render(); });
 $('next').addEventListener('click', () => { st.idx = (st.idx + 1) % rows().length; render(); });
-$('listen').addEventListener('click', () => speak(rows()[st.idx][0]));
-function speak(t) {
-  if (!('speechSynthesis' in window)) { alert('Audio no disponible en este navegador.'); return; }
-  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'en-US'; u.rate = .8; speechSynthesis.speak(u); } catch {}
-}
 
-/* ---------- Pronunciacion ---------- */
+/* ---------- Audio y micrófono: nunca al mismo tiempo ---------- */
+const HAS_TTS = 'speechSynthesis' in window;
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, listening = false;
-function stopRec() { if (rec && listening) { try { rec.abort(); } catch {} } }
-function setMic(on) { listening = on; $('speakBtn').classList.toggle('on', on); $('speakBtn').textContent = on ? '⏹️ Detener' : '🎤 Pronunciar'; }
-function showPron(score, label, cls, heard) {
+const COOLDOWN = 1500;
+let ttsBusy = false, ttsEndAt = 0, ttsFallback = null, cooldownTimer = null;
+let rec = null, listening = false, tainted = false, watchdog = null;
+
+const audioPlaying = () => ttsBusy || (HAS_TTS && (speechSynthesis.speaking || speechSynthesis.pending));
+const inCooldown = () => Date.now() - ttsEndAt < COOLDOWN;
+
+function updateButtons() {
+  const playing = audioPlaying(), cool = !playing && inCooldown();
+  $('listen').disabled = listening;
+  $('speakBtn').disabled = !listening && (playing || cool);
+  $('micHint').textContent = listening ? '🎙️ Micrófono activo: el audio de ejemplo está bloqueado.'
+    : playing ? '🔊 Escucha el ejemplo. Podrás pronunciar cuando termine.'
+    : cool ? 'Prepárate…' : '';
+}
+function ttsDone() {
+  if (!ttsBusy) return;
+  ttsBusy = false; ttsEndAt = Date.now(); clearTimeout(ttsFallback);
+  updateButtons();
+  clearTimeout(cooldownTimer); cooldownTimer = setTimeout(updateButtons, COOLDOWN + 50);
+}
+function stopAudio() { if (HAS_TTS) { try { speechSynthesis.cancel(); } catch {} } ttsDone(); }
+
+$('listen').addEventListener('click', () => {
+  if (listening) return;
+  if (!HAS_TTS) { $('micHint').textContent = 'Audio no disponible en este navegador.'; return; }
+  const t = rows()[st.idx][0];
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(t); u.lang = 'en-US'; u.rate = .8;
+    u.onend = ttsDone; u.onerror = ttsDone;
+    ttsBusy = true; updateButtons();
+    clearTimeout(ttsFallback); ttsFallback = setTimeout(ttsDone, 2500 + t.length * 150);
+    speechSynthesis.speak(u);
+  } catch { ttsDone(); }
+});
+
+function stopRec() {
+  clearInterval(watchdog); watchdog = null;
+  if (rec && listening) { try { rec.abort(); } catch {} }
+}
+function setMic(on) { listening = on; $('speakBtn').classList.toggle('on', on); $('speakBtn').textContent = on ? '⏹️ Detener' : '🎤 Pronunciar'; updateButtons(); }
+function showPron(score, label, cls, heard, words) {
   $('pronBox').classList.remove('hidden');
   $('pronScore').textContent = score === null ? '' : score + '%';
   $('pronScore').className = 'score ' + (cls || '');
   $('pronLabel').textContent = label; $('pronHeard').textContent = heard || '';
+  const box = $('pronWords'); box.replaceChildren();
+  (words || []).forEach(x => { const s = document.createElement('span'); s.className = 'w ' + (x.s === 1 ? 'w1' : x.s > 0 ? 'w5' : 'w0'); s.textContent = x.w; box.appendChild(s); });
 }
+
 $('speakBtn').addEventListener('click', () => {
   if (!SR) { showPron(null, 'Tu navegador no permite reconocimiento de voz. Usa Google Chrome en Android o PC.', '', ''); return; }
   if (listening) { try { rec.stop(); } catch {} return; }
+  if (audioPlaying() || inCooldown()) { updateButtons(); return; }
+  stopAudio(); ttsEndAt = Date.now() - COOLDOWN;
   const target = rows()[st.idx][0], k = key();
-  let got = false;
+  let got = false; tainted = false;
   rec = new SR(); rec.lang = 'en-US'; rec.interimResults = false; rec.maxAlternatives = 5; rec.continuous = false;
-  rec.onstart = () => { setMic(true); showPron(null, '🎙️ Te escucho… di la frase en inglés', '', ''); };
+  rec.onstart = () => {
+    setMic(true); showPron(null, '🎙️ Te escucho… di la frase en inglés', '', '');
+    clearInterval(watchdog);
+    watchdog = setInterval(() => { if (listening && audioPlaying()) { tainted = true; try { rec.abort(); } catch {} } }, 120);
+  };
   rec.onresult = e => {
-    got = true; let best = { s:0, t:'' };
-    const r = e.results[0];
-    for (let i = 0; i < r.length; i++) { const s = pronScore(target, r[i].transcript); if (s > best.s || !best.t) best = { s, t:r[i].transcript }; }
-    const [label, cls] = pronLevel(best.s);
-    showPron(best.s, label, cls, 'Escuché: "' + best.t + '"');
-    if (!Number.isFinite(st.pron[k]) || best.s > st.pron[k]) { st.pron[k] = best.s; save(); }
+    got = true;
+    if (tainted) return;
+    const r = e.results[0]; let best = null;
+    for (let i = 0; i < r.length; i++) {
+      const ev = evaluate(target, r[i].transcript, { lenient:[firstName()] });
+      if (!best || ev.score > best.ev.score) best = { ev, t:r[i].transcript };
+    }
+    const [label, cls] = pronLevel(best.ev.score);
+    showPron(best.ev.score, label, cls, 'Escuché: "' + best.t + '"', best.ev.words);
+    if (!Number.isFinite(st.pron[k]) || best.ev.score > st.pron[k]) { st.pron[k] = best.ev.score; save(); }
     $('pronBest').textContent = 'Tu mejor puntaje en esta frase: ' + st.pron[k] + '%';
   };
   rec.onerror = e => {
     got = true;
+    if (tainted) return;
     const m = { 'not-allowed':'Debes permitir el uso del micrófono para esta app.', 'service-not-allowed':'Debes permitir el uso del micrófono para esta app.', 'no-speech':'No escuché nada. Intenta de nuevo, más cerca del micrófono.', 'network':'El reconocimiento de voz necesita conexión a Internet.', 'audio-capture':'No se encontró micrófono.', 'aborted':'' }[e.error];
     if (m !== '') showPron(null, m || ('No se pudo reconocer la voz (' + e.error + ').'), '', '');
   };
-  rec.onend = () => { setMic(false); if (!got) showPron(null, 'No escuché nada. Intenta de nuevo.', '', ''); };
+  rec.onend = () => {
+    clearInterval(watchdog); watchdog = null; setMic(false);
+    if (tainted) { stopAudio(); showPron(null, '⛔ Intento anulado: sonó el audio de ejemplo mientras grababas. Pronuncia tú solo.', 's-low', ''); return; }
+    if (!got) showPron(null, 'No escuché nada. Intenta de nuevo.', '', '');
+  };
   try { rec.start(); } catch { setMic(false); }
 });
 
 /* ---------- Evaluacion ---------- */
 let q = 0, score = 0, locked = false, finished = false;
-function startQuiz() { stopRec(); q = 0; score = 0; finished = false; $('qHelp').classList.remove('hidden'); question(); show('quiz'); }
+function startQuiz() { stopRec(); stopAudio(); q = 0; score = 0; finished = false; $('qHelp').classList.remove('hidden'); question(); show('quiz'); }
 $('goQuiz').addEventListener('click', startQuiz);
 function question() {
   locked = false; const r = rows();

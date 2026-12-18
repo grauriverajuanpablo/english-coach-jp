@@ -1,0 +1,8 @@
+ENGLISH COACH JP v3.1 - INTERPRETE GRATIS (sin Azure)
+
+SUBIR A GITHUB (5 archivos, reemplazan a los actuales):
+  index.html, app.js, interpreter.js, styles.css, sw.js
+NO tocar: data.js, scoring.js, firebase-config.js, manifest, iconos.
+Firebase: sin cambios. Azure: no se usa.
+
+Requisito: Google Chrome actualizado (138 o superior) en el PC.
